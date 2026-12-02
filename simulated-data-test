@@ -32,7 +32,6 @@ site_corr <- exp(-dist_mat / spatial_range)
 scale_dist_ratio <- outer(log(radii), log(radii), function(a, b) abs(a - b))
 scale_corr <- exp(-0.85 * scale_dist_ratio)
 
-
 # Base spatial field per scale + shared spatial clustering across observations
 Z_scale <- mvrnorm(n = N, mu = rep(0, K), Sigma = scale_corr)
 shared_spatial <- as.vector(mvrnorm(n = 1, mu = rep(0, N), Sigma = site_corr))
@@ -455,7 +454,23 @@ print(p_truth_vs_nimble)
 # First Stan Model Alternative
 # ============================================================================
 
-# Jusfitication: 
+# Jusfitication: Inspired by BLISS. If each's observations responsed is govered by a 
+# scale-speciic relatinship, how do we weight each spatial scale. 
+
+# mu_beta, tau_beta, and beta_raw share information across spatial scales 
+# so noisy estiamtse get pulled to a common pattern unless there is strong 
+# support across the scales. 
+
+# The vector of positive weights sum to 1 across all scales (flat Dirichlet prior). 
+
+# log_sump: instead of adding the six scales together across sites, each site's likelihood is a 
+# weighted mixture of the K scale-speciric normal likelihood. 
+
+# exp_scale_effect: Multiply each scales weight by its soope to summarized
+# weighted-scaled effect per scale. 
+
+# Note: This likely won't work for the simualted data because it does not match a true multi-scale sum (all scales acting
+# simulanteously). 
 
 library(rstan)
 library(tidyverse)
@@ -660,3 +675,231 @@ p_stan_truth <- (p_stan_pi | p_stan_slopes) / p_stan_mu +
   plot_layout(heights = c(1.2, 1))
 
 print(p_stan_truth)
+
+library(tidyverse)
+library(rstan)
+library(MASS)
+library(patchwork)
+
+options(mc.cores = parallel::detectCores())
+rstan_options(auto_write = TRUE)
+
+# =============================================================================
+# 1. SIMULATE NESTED MULTI-SCALE SPATIAL DATA (OPPOSITE SIGNS ACROSS SCALES)
+# =============================================================================
+
+# What is the net additivve effect of covariate at ach spatial scales when they all
+# act together on a landscape? 
+
+# Additive mean: mu
+
+# Bayesian hierarchical (partially pooled) linear regression across spatial scales with Student-
+# t-scale shrinkage. 
+
+# Multi-scale spatial covariates are collinar because nested windows overlapp across space. 
+# Unregularized regression across these scales can produce inflated variance, 
+# and oscillating signs. 
+
+# Relative importance: quantifies each sales total share of the slope magnitude whie
+# maintaing changes in sign. 
+ 
+# Two different likelihoods: 
+
+set.seed(150)
+
+N <- 1500
+radii <- c(250, 1000, 5000, 10000, 15000, 25000)
+scales <- paste0(radii, "m")
+K <- length(radii)
+
+# Sample locations in a 100 km x 100 km landscape (in meters)
+coords <- tibble(
+  site_id = 1:N,
+  x = runif(N, 0, 100000),
+  y = runif(N, 0, 100000)
+)
+dist_mat <- as.matrix(dist(coords[, c("x", "y")]))
+
+# Spatial correlation across sites + correlation decay across nested window sizes
+spatial_range <- 15000
+site_corr <- exp(-dist_mat / spatial_range)
+
+scale_dist_ratio <- outer(log(radii), log(radii), function(a, b) abs(a - b))
+scale_corr <- exp(-0.85 * scale_dist_ratio)
+
+Z_scale <- mvrnorm(n = N, mu = rep(0, K), Sigma = scale_corr)
+shared_spatial <- as.vector(mvrnorm(n = 1, mu = rep(0, N), Sigma = site_corr))
+
+X <- scale(0.75 * Z_scale + 0.25 * shared_spatial)
+colnames(X) <- scales
+
+# True parameters: negative at fine scales (250m, 1km), positive at broad scales (10km-25km)
+alpha_true    <- 2.5
+beta_pos_true <- 1.2
+w_pos_true    <- c(0.00, 0.00, 0.00, 0.10, 0.30, 0.60)
+
+beta_neg_true <- 0.9
+w_neg_true    <- c(0.70, 0.30, 0.00, 0.00, 0.00, 0.00)
+
+sigma_true    <- 0.6
+beta_net_true <- beta_pos_true * w_pos_true - beta_neg_true * w_neg_true
+
+u_spatial <- 0.4 * as.vector(scale(shared_spatial))
+
+mu_true <- alpha_true +
+  as.vector(X %*% beta_net_true) +
+  u_spatial
+
+y <- rnorm(N, mean = mu_true, sd = sigma_true)
+
+# =============================================================================
+# 2. ADDITIVE HIERARCHICAL SCALE-SLOPE STAN MODEL
+# =============================================================================
+stan_hier_scale <- "
+data {
+  int<lower=1> N;
+  int<lower=1> K;
+  matrix[N, K] X;
+  vector[N] y;
+}
+parameters {
+  real alpha;
+  real mu_beta;
+  real<lower=0> tau_beta;
+  vector[K] beta_raw;
+  real<lower=0> sigma;
+}
+transformed parameters {
+  vector[K] beta_net = mu_beta + tau_beta * beta_raw;
+  vector[N] mu = alpha + X * beta_net;
+}
+model {
+  alpha ~ normal(0, 5);
+  mu_beta ~ normal(0, 1);
+  tau_beta ~ student_t(3, 0, 0.5);
+  beta_raw ~ std_normal();
+  sigma ~ exponential(1);
+
+  y ~ normal(mu, sigma);
+}
+generated quantities {
+  vector[K] abs_beta = fabs(beta_net);
+  vector[K] rel_importance = abs_beta / sum(abs_beta);
+}
+"
+
+stan_data <- list(
+  N = N,
+  K = K,
+  X = as.matrix(X),
+  y = as.numeric(y)
+)
+
+fit_hier <- stan(
+  model_code = stan_hier_scale,
+  data = stan_data,
+  iter = 2000,
+  warmup = 1000,
+  chains = 4,
+  seed = 150,
+  control = list(adapt_delta = 0.95)
+)
+
+# =============================================================================
+# 3. DIAGNOSTICS & POSTERIOR SUMMARIES
+# =============================================================================
+print(fit_hier, pars = c("alpha", "mu_beta", "tau_beta", "sigma", "beta_net", "rel_importance"))
+
+sampler_params <- get_sampler_params(fit_hier, inc_warmup = FALSE)
+total_diverg <- sum(sapply(sampler_params, function(ch) sum(ch[, "divergent__"])))
+cat(sprintf("Total post-warmup divergent transitions: %d\n", total_diverg))
+
+post <- rstan::extract(fit_hier)
+beta_draws <- post$beta_net        # S x K
+imp_draws  <- post$rel_importance  # S x K
+alpha_draws <- post$alpha          # S
+sigma_draws <- post$sigma          # S
+
+# Posterior draws of mu: N x S
+mu_draws <- sweep(as.matrix(X) %*% t(beta_draws), 2, alpha_draws, `+`)
+mu_hat   <- rowMeans(mu_draws)
+
+# =============================================================================
+# 4. PLOT RESULTS AGAINST TRUE SIMULATED DATA
+# =============================================================================
+scale_levels <- factor(scales, levels = scales)
+
+# Panel A: Recovered net scale slopes (beta_net) vs. true net slopes
+beta_comp_df <- tibble(
+  scale    = scale_levels,
+  est_mean = colMeans(beta_draws),
+  q2.5     = apply(beta_draws, 2, quantile, 0.025),
+  q97.5    = apply(beta_draws, 2, quantile, 0.975),
+  true_net = beta_net_true
+)
+
+p_beta_comp <- ggplot(beta_comp_df, aes(x = scale)) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey50") +
+  geom_pointrange(
+    aes(y = est_mean, ymin = q2.5, ymax = q97.5, color = "Stan posterior (95% CI)"),
+    size = 0.5, linewidth = 0.8
+  ) +
+  geom_line(aes(y = true_net, group = 1, color = "True net slope"), linewidth = 0.9) +
+  geom_point(aes(y = true_net, color = "True net slope"), shape = 4, size = 3, stroke = 1.2) +
+  scale_color_manual(values = c(
+    "Stan posterior (95% CI)" = "#2563EB",
+    "True net slope" = "#111827"
+  )) +
+  labs(
+    title = "Net Scale Slopes: Stan vs. Truth",
+    subtitle = "Captures negative local and positive broad effects",
+    x = "Spatial Scale", y = "Net slope (beta_net)", color = NULL
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    axis.text.x = element_text(angle = 35, hjust = 1),
+    legend.position = "top"
+  )
+
+# Panel B: Relative scale importance share vs. true share of |beta_net_true|
+true_share <- abs(beta_net_true) / sum(abs(beta_net_true))
+
+imp_comp_df <- tibble(
+  scale      = scale_levels,
+  est_share  = colMeans(imp_draws),
+  q2.5       = apply(imp_draws, 2, quantile, 0.025),
+  q97.5      = apply(imp_draws, 2, quantile, 0.975),
+  true_share = true_share
+)
+
+p_imp_comp <- ggplot(imp_comp_df, aes(x = scale)) +
+  geom_col(aes(y = est_share), fill = "#0D9488", alpha = 0.8, width = 0.58) +
+  geom_errorbar(aes(ymin = q2.5, ymax = q97.5), width = 0.18, color = "#115E59") +
+  geom_point(aes(y = true_share), color = "#111827", shape = 4, size = 3, stroke = 1.2) +
+  labs(
+    title = "Relative Scale Importance Share",
+    subtitle = "Bars/CIs = posterior |beta_k| / sum(|beta|) | X = true share",
+    x = "Spatial Scale", y = "Importance share"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(axis.text.x = element_text(angle = 35, hjust = 1))
+
+# Panel C: Posterior mean predicted mu_hat vs. true mean mu_true
+rmse_mu <- sqrt(mean((mu_hat - mu_true)^2))
+cor_mu  <- cor(mu_hat, mu_true)
+
+p_mu_comp <- tibble(mu_true = mu_true, mu_hat = mu_hat) |>
+  ggplot(aes(x = mu_true, y = mu_hat)) +
+  geom_point(alpha = 0.22, size = 1.1, color = "#374151") +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "#DC2626", linewidth = 0.9) +
+  labs(
+    title = "Predicted Mean (mu_hat) vs. True Mean (mu_true)",
+    subtitle = sprintf("RMSE = %.3f | Pearson r = %.3f (dashed red = 1:1 truth)", rmse_mu, cor_mu),
+    x = "True expected mean (mu_true)", y = "Stan posterior mean (mu_hat)"
+  ) +
+  theme_minimal(base_size = 11)
+
+p_final <- (p_beta_comp | p_imp_comp) / p_mu_comp +
+  plot_layout(heights = c(1.15, 1))
+
+print(p_final)
