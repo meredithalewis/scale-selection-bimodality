@@ -1,0 +1,662 @@
+library(tidyverse)
+library(rstan)
+library(MASS)
+library(patchwork)
+
+options(mc.cores = parallel::detectCores())
+rstan_options(auto_write = TRUE)
+options(error = NULL)
+
+set.seed(150)
+
+N <- 1500
+radii <- c(250, 1000, 5000, 10000, 15000, 25000)
+scales <- paste0(radii, "m")
+K <- length(radii)
+
+# 1. Sample locations in a 100 km x 100 km landscape (in meters)
+coords <- tibble(
+  site_id = 1:N,
+  x = runif(N, 0, 100000),
+  y = runif(N, 0, 100000)
+)
+dist_mat <- as.matrix(dist(coords[, c("x", "y")]))
+
+# 2. Simulate spatial field across scales:
+#    - Within-point scale correlation decays as radii diverge
+#    - Across-point spatial autocorrelation decays with distance between sites
+spatial_range <- 15000 # 15 km spatial correlation length
+site_corr <- exp(-dist_mat / spatial_range)
+
+# Scale-to-scale correlation matrix (stronger for nearby radii, weaker across 250m vs 25km)
+scale_dist_ratio <- outer(log(radii), log(radii), function(a, b) abs(a - b))
+scale_corr <- exp(-0.85 * scale_dist_ratio)
+
+
+# Base spatial field per scale + shared spatial clustering across observations
+Z_scale <- mvrnorm(n = N, mu = rep(0, K), Sigma = scale_corr)
+shared_spatial <- as.vector(mvrnorm(n = 1, mu = rep(0, N), Sigma = site_corr))
+
+X <- scale(0.75 * Z_scale + 0.25 * shared_spatial)
+colnames(X) <- scales
+
+# 3. True parameters (same two-mechanism structure)
+alpha_true    <- 2.5
+beta_pos_true <- 1.2
+w_pos_true    <- c(0.00, 0.00, 0.00, 0.10, 0.30, 0.60)
+
+beta_neg_true <- 0.9
+w_neg_true    <- c(0.70, 0.30, 0.00, 0.00, 0.00, 0.00)
+
+sigma_true    <- 0.6
+beta_net_true <- beta_pos_true * w_pos_true - beta_neg_true * w_neg_true
+
+# Optional: add a spatially correlated unmeasured confounder / random effect
+u_spatial <- 0.4 * as.vector(scale(shared_spatial))
+
+mu_true <- alpha_true +
+  beta_pos_true * as.vector(X %*% w_pos_true) -
+  beta_neg_true * as.vector(X %*% w_neg_true) +
+  u_spatial
+
+# Continuous response (or swap to rbinom(N, 1, plogis(mu_true - 2.5)) for binary selection)
+y <- rnorm(N, mean = mu_true, sd = sigma_true)
+
+# Basic Plots of the simulated data
+
+# Order scales cleanly along the x-axis
+scale_levels <- c("250m", "1000m", "5000m", "10000m", "15000m", "25000m")
+colnames(X) <- scale_levels
+
+# -----------------------------------------------------------------------------
+# 1. CORRELATION MATRIX ACROSS SCALES
+# -----------------------------------------------------------------------------
+cor_df <- cor(X) |>
+  as.data.frame() |>
+  rownames_to_column("scale_1") |>
+  pivot_longer(-scale_1, names_to = "scale_2", values_to = "corr") |>
+  mutate(
+    scale_1 = factor(scale_1, levels = scale_levels),
+    scale_2 = factor(scale_2, levels = scale_levels)
+  )
+
+p_cor <- ggplot(cor_df, aes(x = scale_1, y = scale_2, fill = corr)) +
+  geom_tile(color = "white", linewidth = 0.6) +
+  geom_text(aes(label = sprintf("%.2f", corr)), size = 3.2) +
+  scale_fill_gradient2(
+    low = "#2166AC", mid = "#F7F7F7", high = "#B2182B",
+    midpoint = 0, limits = c(-1, 1)
+  ) +
+  labs(
+    title = "Correlation Across Spatial Scales",
+    x = NULL, y = NULL, fill = "r"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(axis.text.x = element_text(angle = 35, hjust = 1))
+
+# -----------------------------------------------------------------------------
+# 2. TRUE SCALE WEIGHTS & IMPLIED NET EFFECT ACROSS SCALES
+# -----------------------------------------------------------------------------
+truth_df <- tibble(
+  scale = factor(scale_levels, levels = scale_levels),
+  w_pos = w_pos_true,
+  w_neg = w_neg_true,
+  beta_net = beta_net_true
+)
+
+p_weights <- truth_df |>
+  pivot_longer(c(w_pos, w_neg), names_to = "mechanism", values_to = "weight") |>
+  mutate(
+    mechanism = recode(
+      mechanism,
+      w_pos = "Positive weight (w_pos)",
+      w_neg = "Negative weight (w_neg)"
+    )
+  ) |>
+  ggplot(aes(x = scale, y = weight, fill = mechanism)) +
+  geom_col(position = position_dodge(width = 0.7), width = 0.62) +
+  scale_fill_manual(values = c("Positive weight (w_pos)" = "#1B7837", "Negative weight (w_neg)" = "#762A83")) +
+  labs(
+    title = "True Scale Weights",
+    x = "Scale", y = "Weight", fill = NULL
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    axis.text.x = element_text(angle = 35, hjust = 1),
+    legend.position = "top"
+  )
+
+p_net <- ggplot(truth_df, aes(x = scale, y = beta_net, group = 1)) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey50") +
+  geom_line(linewidth = 0.9, color = "#2B2D42") +
+  geom_point(aes(color = beta_net >= 0), size = 3) +
+  scale_color_manual(values = c("TRUE" = "#D95F02", "FALSE" = "#7570B3"), guide = "none") +
+  labs(
+    title = "True Net Effect Across Scales",
+    subtitle = "beta_pos * w_pos - beta_neg * w_neg",
+    x = "Scale", y = "Net effect"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(axis.text.x = element_text(angle = 35, hjust = 1))
+
+# -----------------------------------------------------------------------------
+# 3. MARGINAL RELATIONSHIP: y VS. EACH SCALE
+# -----------------------------------------------------------------------------
+sim_long <- as_tibble(X) |>
+  mutate(y = y, mu_true = mu_true) |>
+  pivot_longer(all_of(scale_levels), names_to = "scale", values_to = "x_val") |>
+  mutate(scale = factor(scale, levels = scale_levels))
+
+p_scatter <- ggplot(sim_long, aes(x = x_val, y = y)) +
+  geom_point(alpha = 0.14, size = 0.9, color = "grey30") +
+  geom_smooth(method = "loess", se = TRUE, color = "#D95F02", linewidth = 0.9) +
+  facet_wrap(~scale, ncol = 3) +
+  labs(
+    title = "Marginal Response y by Scale (with LOESS Smoother)",
+    subtitle = "Raw bivariate trends reflect scale correlation as well as true weights",
+    x = "Standardized predictor (X)", y = "Response (y)"
+  ) +
+  theme_minimal(base_size = 11)
+
+# -----------------------------------------------------------------------------
+# 4. TRUE MEAN (mu_true) VS. OBSERVED y
+# -----------------------------------------------------------------------------
+p_mu_y <- tibble(mu_true = mu_true, y = y) |>
+  ggplot(aes(x = mu_true, y = y)) +
+  geom_point(alpha = 0.2, size = 1.1, color = "grey35") +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "#B2182B", linewidth = 0.9) +
+  labs(
+    title = "Observed y vs. True Mean (mu_true)",
+    subtitle = "Spread around dashed 1:1 line shows observation noise (sigma)",
+    x = "True expected value (mu_true)", y = "Simulated y"
+  ) +
+  theme_minimal(base_size = 11)
+
+# Combine into clean exploratory panels
+(p_cor | (p_weights / p_net)) + plot_layout(widths = c(1.15, 1))
+p_scatter / p_mu_y + plot_layout(heights = c(1.6, 1))
+
+
+# =============================================================================
+# Fit Standard BLISS Model in NIMBLE First 
+# =============================================================================
+
+library(nimble)
+
+# Suppose X (N x K) and y (length N) are already simulated
+N <- nrow(X)
+K <- ncol(X)
+
+bliss_code <- nimbleCode({
+  alpha ~ dnorm(0, sd = 5)
+  beta  ~ dnorm(0, sd = 2)
+  sigma ~ dexp(1)
+  
+  # Prior over candidate spatial scales
+  pi[1:K] ~ ddirch(prior_alpha[1:K])
+  
+  for (j in 1:N) {
+    # Latent scale indicator for observation j (or use a single global indicator z ~ dcat(pi[1:K]))
+    z[j] ~ dcat(pi[1:K])
+    mu[j] <- alpha + beta * X[j, z[j]]
+    y[j] ~ dnorm(mu[j], sd = sigma)
+  }
+})
+
+constants <- list(N = N, K = K, prior_alpha = rep(1, K))
+data      <- list(y = y, X = X)
+inits     <- list(
+  alpha = mean(y),
+  beta  = 0,
+  sigma = sd(y),
+  pi    = rep(1 / K, K),
+  z     = sample(1:K, size = N, replace = TRUE)
+)
+
+nim_model <- nimbleModel(code = bliss_code, constants = constants, data = data, inits = inits)
+c_model   <- compileNimble(nim_model)
+mcmc_conf <- configureMCMC(nim_model, monitors = c("alpha", "beta", "sigma", "pi", "z"))
+c_mcmc    <- compileNimble(buildMCMC(mcmc_conf), project = nim_model)
+
+samples <- runMCMC(c_mcmc, niter = 4000, nburnin = 1000, nchains = 3, samplesAsCodaMCMC = TRUE)
+
+library(tidyverse)
+library(coda)
+library(patchwork)
+
+# Combine MCMC chains into a single matrix of post-burnin draws
+mat <- as.matrix(as.mcmc.list(samples))
+
+scale_levels <- c("250m", "1000m", "5000m", "10000m", "15000m", "25000m")
+
+# -----------------------------------------------------------------------------
+# 1. POSTERIOR SCALE WEIGHTS: pi[1:K]
+# -----------------------------------------------------------------------------
+pi_cols <- paste0("pi[", seq_along(scale_levels), "]")
+
+pi_df <- map2_dfr(pi_cols, scale_levels, function(col_name, sc_label) {
+  d <- mat[, col_name]
+  tibble(
+    scale = factor(sc_label, levels = scale_levels),
+    mean  = mean(d),
+    q2.5  = quantile(d, 0.025),
+    q97.5 = quantile(d, 0.975)
+  )
+})
+
+p_pi <- ggplot(pi_df, aes(x = scale, y = mean)) +
+  geom_col(fill = "#2B6CB0", width = 0.62, alpha = 0.9) +
+  geom_errorbar(aes(ymin = q2.5, ymax = q97.5), width = 0.2) +
+  geom_hline(yintercept = 1 / length(scale_levels), linetype = "dashed", color = "grey45") +
+  labs(
+    title = "Posterior Scale Weights (pi)",
+    subtitle = "Mean and 95% credible interval (dashed line = uniform prior baseline)",
+    x = "Spatial Scale", y = "Posterior weight"
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(axis.text.x = element_text(angle = 35, hjust = 1))
+
+# -----------------------------------------------------------------------------
+# 2. POSTERIOR DISTRIBUTION OF SINGLE SHARED SLOPE: beta
+# -----------------------------------------------------------------------------
+beta_df <- tibble(beta = mat[, "beta"])
+
+p_beta <- ggplot(beta_df, aes(x = beta)) +
+  geom_density(fill = "#D97706", alpha = 0.35, color = "#B45309", linewidth = 0.9) +
+  geom_vline(xintercept = mean(beta_df$beta), linetype = "solid", color = "#92400E", linewidth = 0.8) +
+  geom_vline(xintercept = 0, linetype = "dashed", color = "grey40") +
+  labs(
+    title = "Posterior of Shared Slope (beta)",
+    subtitle = sprintf("Mean = %.2f (95%% CI: [%.2f, %.2f])",
+                       mean(beta_df$beta),
+                       quantile(beta_df$beta, 0.025),
+                       quantile(beta_df$beta, 0.975)),
+    x = "beta", y = "Density"
+  ) +
+  theme_minimal(base_size = 11)
+
+# -----------------------------------------------------------------------------
+# 3. MEAN ASSIGNED SCALE BY OBSERVATION (ONLY IF z WAS MONITORED)
+# -----------------------------------------------------------------------------
+z_cols <- paste0("z[", seq_len(nrow(X)), "]")
+if (all(z_cols %in% colnames(mat))) {
+  z_mat <- mat[, z_cols, drop = FALSE]
+  # Proportion of posterior draws each observation j spent at each scale k
+  z_prop <- sapply(seq_along(scale_levels), function(k) colMeans(z_mat == k))
+  colnames(z_prop) <- scale_levels
+  
+  z_long <- as_tibble(z_prop) |>
+    mutate(obs = row_number(), y = y) |>
+    pivot_longer(all_of(scale_levels), names_to = "scale", values_to = "prob") |>
+    mutate(scale = factor(scale, levels = scale_levels))
+  
+  p_z <- ggplot(z_long, aes(x = obs, y = scale, fill = prob)) +
+    geom_tile() +
+    scale_fill_viridis_c(option = "mako", limits = c(0, 1)) +
+    labs(
+      title = "Observation-Level Scale Assignment Proportions (z[j])",
+      subtitle = "Shows how often each observation j is assigned to scale k across draws",
+      x = "Observation index (j)", y = "Scale", fill = "P(z_j = k)"
+    ) +
+    theme_minimal(base_size = 11)
+} else {
+  p_z <- ggplot() +
+    annotate("text", x = 0.5, y = 0.5, label = "z was not monitored (faster MCMC)") +
+    theme_void()
+}
+
+# -----------------------------------------------------------------------------
+# 4. POSTERIOR PREDICTIVE CHECK: PREDICTED VS. OBSERVED y
+# -----------------------------------------------------------------------------
+alpha_draws <- mat[, "alpha"]
+beta_draws  <- mat[, "beta"]
+pi_draws    <- mat[, pi_cols, drop = FALSE]
+
+# Expected X_{j, z_j} | pi as an N x S matrix (N observations by S posterior draws)
+expected_X <- as.matrix(X) %*% t(pi_draws)
+
+# Multiply each column s (posterior draw s) by beta_draws[s]
+mu_draws <- sweep(expected_X, 2, beta_draws, `*`)
+
+# Add alpha_draws[s] to each column s (or row-wise if transposed)
+mu_draws <- sweep(mu_draws, 2, alpha_draws, `+`)
+
+# Posterior mean prediction for each observation j = 1..N
+mu_hat <- rowMeans(mu_draws)
+
+ppc_df <- tibble(y_obs = y, mu_hat = mu_hat)
+
+p_ppc <- ggplot(ppc_df, aes(x = mu_hat, y = y_obs)) +
+  geom_point(alpha = 0.2, size = 1.1, color = "grey35") +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "#DC2626", linewidth = 0.9) +
+  labs(
+    title = "Observed y vs. Posterior Mean Predicted y",
+    subtitle = "Departure from 1:1 line shows fit limits of a single scale + single beta",
+    x = "Posterior mean prediction", y = "Observed y"
+  ) +
+  theme_minimal(base_size = 11)
+
+(p_pi | p_beta) / (p_z | p_ppc)
+
+# ============================================================================
+# Compare the NIMBLE MODEL TO THE SIMULATED DATA
+# =============================================================================
+
+library(tidyverse)
+library(coda)
+library(patchwork)
+
+mat <- as.matrix(as.mcmc.list(samples))
+scale_levels <- c("250m", "1000m", "5000m", "10000m", "15000m", "25000m")
+K <- length(scale_levels)
+pi_cols <- paste0("pi[", seq_len(K), "]")
+
+pi_draws    <- mat[, pi_cols, drop = FALSE]
+beta_draws  <- mat[, "beta"]
+alpha_draws <- mat[, "alpha"]
+
+# -----------------------------------------------------------------------------
+# A. NIMBLE POSTERIOR WEIGHTS (pi) VS. TRUE WEIGHTS (w_pos_true, w_neg_true)
+# -----------------------------------------------------------------------------
+w_comp_df <- tibble(
+  scale       = factor(scale_levels, levels = scale_levels),
+  nimble_mean = colMeans(pi_draws),
+  nimble_q2.5 = apply(pi_draws, 2, quantile, 0.025),
+  nimble_q97.5 = apply(pi_draws, 2, quantile, 0.975),
+  w_pos_true  = w_pos_true,
+  w_neg_true  = w_neg_true
+)
+
+p_comp_weights <- ggplot(w_comp_df, aes(x = scale)) +
+  geom_col(aes(y = nimble_mean), fill = "#2563EB", alpha = 0.8, width = 0.58) +
+  geom_errorbar(aes(ymin = nimble_q2.5, ymax = nimble_q97.5), width = 0.18, color = "#1E3A8A") +
+  geom_point(aes(y = w_pos_true, shape = "True w_pos (+)"), color = "#15803D", size = 3.2, stroke = 1.2) +
+  geom_point(aes(y = w_neg_true, shape = "True w_neg (-)"), color = "#BE123C", size = 3.2, stroke = 1.2) +
+  scale_shape_manual(values = c("True w_pos (+)" = 16, "True w_neg (-)" = 17)) +
+  labs(
+    title = "Scale Weights: NIMBLE pi vs. True Weights",
+    subtitle = "Blue bars/CIs = NIMBLE posterior pi | Green/Red points = true positive/negative weights",
+    x = "Spatial Scale", y = "Weight", shape = NULL
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    axis.text.x = element_text(angle = 35, hjust = 1),
+    legend.position = "top"
+  )
+
+# -----------------------------------------------------------------------------
+# B. IMPLIED SINGLE-SLOPE EFFECT (beta * pi_k) VS. TRUE NET SLOPE (beta_net_true)
+# -----------------------------------------------------------------------------
+imp_draws <- sweep(pi_draws, 1, beta_draws, `*`)
+
+eff_comp_df <- tibble(
+  scale         = factor(scale_levels, levels = scale_levels),
+  nimble_mean   = colMeans(imp_draws),
+  nimble_q2.5   = apply(imp_draws, 2, quantile, 0.025),
+  nimble_q97.5  = apply(imp_draws, 2, quantile, 0.975),
+  beta_net_true = beta_net_true
+)
+
+p_comp_effect <- ggplot(eff_comp_df, aes(x = scale)) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey50") +
+  geom_pointrange(
+    aes(y = nimble_mean, ymin = nimble_q2.5, ymax = nimble_q97.5, color = "NIMBLE (beta * pi_k)"),
+    size = 0.5, linewidth = 0.8
+  ) +
+  geom_line(
+    aes(y = beta_net_true, group = 1, color = "True net slope"),
+    linewidth = 0.9
+  ) +
+  geom_point(
+    aes(y = beta_net_true, color = "True net slope"),
+    shape = 4, size = 3, stroke = 1.2
+  ) +
+  scale_color_manual(values = c("NIMBLE (beta * pi_k)" = "#D97706", "True net slope" = "#111827")) +
+  labs(
+    title = "Scale Effects: NIMBLE Implied Effect vs. True Net Slope",
+    subtitle = "Black X/line = true beta_net_true | Amber = NIMBLE single-slope implied contribution",
+    x = "Spatial Scale", y = "Effect magnitude", color = NULL
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    axis.text.x = element_text(angle = 35, hjust = 1),
+    legend.position = "top"
+  )
+
+# -----------------------------------------------------------------------------
+# C. POSTERIOR PREDICTED MEAN (mu_hat) VS. TRUE MEAN (mu_true)
+# -----------------------------------------------------------------------------
+mu_draws <- sweep(as.matrix(X) %*% t(imp_draws), 2, alpha_draws, `+`)
+mu_hat   <- rowMeans(mu_draws)
+
+pred_comp_df <- tibble(
+  mu_true = mu_true,
+  mu_hat  = mu_hat,
+  y_obs   = y
+)
+
+p_comp_mu <- ggplot(pred_comp_df, aes(x = mu_true, y = mu_hat)) +
+  geom_point(alpha = 0.22, size = 1.1, color = "#374151") +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "#DC2626", linewidth = 0.9) +
+  labs(
+    title = "Predicted Mean (mu_hat) vs. True Mean (mu_true)",
+    subtitle = "Points off the red 1:1 line show bias/error from single-scale, single-sign BLISS",
+    x = "True expected mean (mu_true)", y = "NIMBLE posterior mean (mu_hat)"
+  ) +
+  theme_minimal(base_size = 11)
+
+# Assemble side-by-side / stacked truth-vs-NIMBLE comparison figure
+p_truth_vs_nimble <- (p_comp_weights | p_comp_effect) / p_comp_mu +
+  plot_layout(heights = c(1.15, 1))
+
+print(p_truth_vs_nimble)
+
+# ============================================================================
+# First Stan Model Alternative
+# ============================================================================
+
+# Jusfitication: 
+
+library(rstan)
+library(tidyverse)
+
+options(mc.cores = parallel::detectCores())
+rstan_options(auto_write = TRUE)
+
+stan_dat <- list(
+  N = nrow(X),
+  K = ncol(X),
+  X = as.matrix(X),
+  y = as.numeric(y),
+  alpha_prior = rep(1, ncol(X))
+)
+
+fit_bliss_signed <- stan(
+  model_code = "
+  data {
+    int<lower=1> N;
+    int<lower=1> K;
+    matrix[N, K] X;
+    vector[N] y;
+    vector<lower=0>[K] alpha_prior;
+  }
+  parameters {
+    real alpha;
+    real mu_beta;
+    real<lower=0> tau_beta;
+    vector[K] beta_raw;
+    simplex[K] pi;
+    real<lower=0> sigma;
+  }
+  transformed parameters {
+    vector[K] beta = mu_beta + tau_beta * beta_raw;
+  }
+  model {
+    vector[K] log_pi = log(pi);
+    alpha ~ normal(0, 5);
+    mu_beta ~ normal(0, 1.5);
+    tau_beta ~ student_t(3, 0, 1);
+    beta_raw ~ std_normal();
+    pi ~ dirichlet(alpha_prior);
+    sigma ~ exponential(1);
+
+    for (n in 1:N) {
+      vector[K] lps;
+      for (k in 1:K) {
+        real mu_nk = alpha + beta[k] * X[n, k];
+        lps[k] = log_pi[k] + normal_lpdf(y[n] | mu_nk, sigma);
+      }
+      target += log_sum_exp(lps);
+    }
+  }
+  generated quantities {
+    vector[K] exp_scale_effect = pi .* beta;
+    vector[N] mu_hat;
+    vector[N] log_lik;
+    array[N] real y_rep;
+    {
+      vector[K] log_pi = log(pi);
+      for (n in 1:N) {
+        vector[K] lps;
+        real mu_n_marginal = 0;
+        for (k in 1:K) {
+          real mu_nk = alpha + beta[k] * X[n, k];
+          lps[k] = log_pi[k] + normal_lpdf(y[n] | mu_nk, sigma);
+          mu_n_marginal += pi[k] * mu_nk;
+        }
+        log_lik[n] = log_sum_exp(lps);
+        mu_hat[n] = mu_n_marginal;
+        y_rep[n] = normal_rng(mu_n_marginal, sigma);
+      }
+    }
+  }
+  ",
+  data = stan_dat,
+  iter = 2000,
+  warmup = 1000,
+  chains = 4,
+  seed = 150,
+  control = list(adapt_delta = 0.95)
+)
+
+# Inspect key scale parameters
+print(fit_bliss_signed, pars = c("alpha", "mu_beta", "tau_beta", "sigma", "pi", "beta", "exp_scale_effect"))
+
+# Extract posterior means for direct comparison against truth
+post <- rstan::extract(fit_bliss_signed)
+beta_hat <- colMeans(post$beta)
+pi_hat   <- colMeans(post$pi)
+eff_hat  <- colMeans(post$exp_scale_effect)
+mu_post  <- colMeans(post$mu_hat)
+
+## Plotting
+
+scale_levels <- c("250m", "1000m", "5000m", "10000m", "15000m", "25000m")
+K <- length(scale_levels)
+
+post <- rstan::extract(fit_bliss_signed)
+pi_draws   <- post$pi          # S x K
+beta_draws <- post$beta        # S x K
+eff_draws  <- post$exp_scale_effect # S x K (pi .* beta)
+mu_draws   <- post$mu_hat      # S x N
+
+# -----------------------------------------------------------------------------
+# 1. POSTERIOR SCALE WEIGHTS (pi) VS. TRUE WEIGHTS (w_pos_true, w_neg_true)
+# -----------------------------------------------------------------------------
+pi_comp_df <- tibble(
+  scale      = factor(scale_levels, levels = scale_levels),
+  stan_mean  = colMeans(pi_draws),
+  stan_q2.5  = apply(pi_draws, 2, quantile, 0.025),
+  stan_q97.5 = apply(pi_draws, 2, quantile, 0.975),
+  w_pos_true = w_pos_true,
+  w_neg_true = w_neg_true
+)
+
+p_stan_pi <- ggplot(pi_comp_df, aes(x = scale)) +
+  geom_col(aes(y = stan_mean), fill = "#2563EB", alpha = 0.85, width = 0.58) +
+  geom_errorbar(aes(ymin = stan_q2.5, ymax = stan_q97.5), width = 0.18, color = "#1E3A8A") +
+  geom_point(aes(y = w_pos_true, shape = "True w_pos (+)"), color = "#15803D", size = 3.2, stroke = 1.2) +
+  geom_point(aes(y = w_neg_true, shape = "True w_neg (-)"), color = "#BE123C", size = 3.2, stroke = 1.2) +
+  scale_shape_manual(values = c("True w_pos (+)" = 16, "True w_neg (-)" = 17)) +
+  labs(
+    title = "Scale Weights: Stan pi vs. True Weights",
+    subtitle = "Bars/CIs = posterior pi | Green/Red = true positive/negative weights",
+    x = "Spatial Scale", y = "Weight", shape = NULL
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    axis.text.x = element_text(angle = 35, hjust = 1),
+    legend.position = "top"
+  )
+
+# -----------------------------------------------------------------------------
+# 2. SCALE-SPECIFIC SLOPES (beta[k]) & WEIGHTED EFFECT (pi .* beta) VS. TRUTH
+# -----------------------------------------------------------------------------
+slope_comp_df <- bind_rows(
+  tibble(
+    scale  = factor(scale_levels, levels = scale_levels),
+    metric = "Scale-weighted (pi * beta)",
+    mean   = colMeans(eff_draws),
+    q2.5   = apply(eff_draws, 2, quantile, 0.025),
+    q97.5  = apply(eff_draws, 2, quantile, 0.975),
+    truth  = beta_net_true
+  ),
+  tibble(
+    scale  = factor(scale_levels, levels = scale_levels),
+    metric = "Unweighted scale slope (beta[k])",
+    mean   = colMeans(beta_draws),
+    q2.5   = apply(beta_draws, 2, quantile, 0.025),
+    q97.5  = apply(beta_draws, 2, quantile, 0.975),
+    truth  = beta_net_true
+  )
+)
+
+p_stan_slopes <- ggplot(slope_comp_df, aes(x = scale)) +
+  geom_hline(yintercept = 0, linetype = "dashed", color = "grey50") +
+  geom_pointrange(
+    aes(y = mean, ymin = q2.5, ymax = q97.5, color = metric),
+    position = position_dodge(width = 0.35), size = 0.45, linewidth = 0.75
+  ) +
+  geom_line(aes(y = truth, group = 1), color = "#111827", linewidth = 0.9) +
+  geom_point(aes(y = truth), color = "#111827", shape = 4, size = 3, stroke = 1.2) +
+  scale_color_manual(values = c(
+    "Scale-weighted (pi * beta)" = "#D97706",
+    "Unweighted scale slope (beta[k])" = "#7C3AED"
+  )) +
+  labs(
+    title = "Slopes & Weighted Effects vs. True Net Slope",
+    subtitle = "Black X/line = true beta_net_true | Colored = Stan posterior mean & 95% CI",
+    x = "Spatial Scale", y = "Slope / Effect", color = NULL
+  ) +
+  theme_minimal(base_size = 11) +
+  theme(
+    axis.text.x = element_text(angle = 35, hjust = 1),
+    legend.position = "top"
+  )
+
+# -----------------------------------------------------------------------------
+# 3. POSTERIOR PREDICTED MEAN (mu_hat) VS. TRUE MEAN (mu_true)
+# -----------------------------------------------------------------------------
+mu_hat_stan <- colMeans(mu_draws)
+rmse_mu     <- sqrt(mean((mu_hat_stan - mu_true)^2))
+cor_mu      <- cor(mu_hat_stan, mu_true)
+
+pred_comp_df <- tibble(
+  mu_true = mu_true,
+  mu_hat  = mu_hat_stan
+)
+
+p_stan_mu <- ggplot(pred_comp_df, aes(x = mu_true, y = mu_hat)) +
+  geom_point(alpha = 0.22, size = 1.1, color = "#374151") +
+  geom_abline(slope = 1, intercept = 0, linetype = "dashed", color = "#DC2626", linewidth = 0.9) +
+  labs(
+    title = "Posterior Predicted Mean (mu_hat) vs. True Mean (mu_true)",
+    subtitle = sprintf("RMSE = %.3f | Pearson r = %.3f (dashed red = 1:1 truth)", rmse_mu, cor_mu),
+    x = "True expected mean (mu_true)", y = "Stan posterior mean (mu_hat)"
+  ) +
+  theme_minimal(base_size = 11)
+
+p_stan_truth <- (p_stan_pi | p_stan_slopes) / p_stan_mu +
+  plot_layout(heights = c(1.2, 1))
+
+print(p_stan_truth)
